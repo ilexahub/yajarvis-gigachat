@@ -1,8 +1,8 @@
 {
   "id": "gigachat",
   "name": "GigaChat",
-  "version": "0.3.2",
-  "description": "Текстовая модель GigaChat для Джарвиса. Умеет выбирать модель и в режиме «Авто» брать Lite для простых просьб и Ultra для сложных вопросов. Переводит инструменты колонки в функции Сбера. Ходит только на адреса Сбера и доверяет корню Минцифры только внутри этого плагина.",
+  "version": "0.4.0",
+  "description": "Текстовая модель GigaChat для Джарвиса. В режиме «Авто» сначала отвечает быстрая модель, а сложный вопрос или просьбу разобрать подробнее передаёт эксперту. Переводит инструменты колонки в функции Сбера. Ходит только на адреса Сбера и доверяет корню Минцифры только внутри этого плагина.",
   "author": "ilexahub",
   "homepage": "https://github.com/ilexahub/yajarvis-gigachat",
   "kind": "lua",
@@ -49,7 +49,7 @@
         "GigaChat-3-Ultra"
       ],
       "option_labels": {
-        "auto": "Авто: простые на Lite, сложные на Ultra",
+        "auto": "Авто: сначала быстрая модель, сложное — эксперту",
         "GigaChat-2": "GigaChat 2 Lite",
         "GigaChat-2-Pro": "GigaChat 2 Pro",
         "GigaChat-2-Max": "GigaChat 2 Max",
@@ -57,7 +57,48 @@
         "GigaChat-3-Pro": "GigaChat 3 Pro",
         "GigaChat-3-Ultra": "GigaChat 3 Ultra"
       },
-      "hint": "В авто простые команды и короткие вопросы идут на GigaChat-2, сложные — на GigaChat-3-Ultra. Если лимит модели кончился, плагин берёт следующую."
+      "hint": "В авто обычный ответ даёт быстрая модель. Сложный вопрос и просьбу «подробнее» разбирает эксперт. GigaChat 2 Pro остаётся только для ручного выбора."
+    },
+    {
+      "key": "fast_model",
+      "label": "Быстрая модель",
+      "type": "select",
+      "default": "GigaChat-3-Lightning",
+      "options": ["GigaChat-3-Lightning", "GigaChat-2"],
+      "option_labels": {
+        "GigaChat-3-Lightning": "GigaChat 3 Lightning",
+        "GigaChat-2": "GigaChat 2 Lite"
+      },
+      "hint": "Ей авто отдаёт первый ответ и служебные короткие запросы ядра."
+    },
+    {
+      "key": "expert_model",
+      "label": "Экспертная модель",
+      "type": "select",
+      "default": "GigaChat-3-Ultra",
+      "options": ["GigaChat-3-Ultra", "GigaChat-3-Pro", "choose"],
+      "option_labels": {
+        "GigaChat-3-Ultra": "GigaChat 3 Ultra",
+        "GigaChat-3-Pro": "GigaChat 3 Pro",
+        "choose": "Быстрая модель сама выбирает Pro или Ultra"
+      },
+      "hint": "По замерам на сложных вопросах Ultra и GigaChat 3 Pro близки по качеству, Ultra оставлена по умолчанию. Если лимит эксперта кончился, плагин снижает модель и не берёт GigaChat 2 Pro."
+    },
+    {
+      "key": "offer_detail",
+      "label": "Предлагать подробный ответ",
+      "type": "bool",
+      "default": true,
+      "hint": "После короткого ответа быстрая модель может спросить «Разобрать подробнее?». Согласие или просьба «подробнее» уходит эксперту."
+    },
+    {
+      "key": "expert_wait_s",
+      "label": "Ожидание эксперта, с",
+      "type": "number",
+      "default": 8,
+      "min": 4,
+      "max": 12,
+      "hint": "Сколько секунд ждать ответ эксперта. Весь запрос плагина по-прежнему укладывается в 18 секунд."
     }
   ]
 }

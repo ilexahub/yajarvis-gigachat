@@ -1,7 +1,7 @@
 local TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 local CHAT_URL = "https://api.giga.chat/v1/chat/completions"
-local SIMPLE_MODEL = "GigaChat-2"
-local HARD_MODEL = "GigaChat-3-Ultra"
+local DEFAULT_FAST = "GigaChat-3-Lightning"
+local DEFAULT_EXPERT = "GigaChat-3-Ultra"
 
 local KNOWN = {
   auto = true,
@@ -13,26 +13,25 @@ local KNOWN = {
   ["GigaChat-3-Ultra"] = true,
 }
 
+local FAST_MODELS = {
+  ["GigaChat-2"] = true,
+  ["GigaChat-3-Lightning"] = true,
+}
+
+local EXPERT_MODELS = {
+  choose = true,
+  ["GigaChat-3-Pro"] = true,
+  ["GigaChat-3-Ultra"] = true,
+}
+
+-- GigaChat-2-Pro в авто не участвует: остаётся только ручной выбор.
 local FALLBACK = {
-  ["GigaChat-3-Ultra"] = { "GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2" },
-  ["GigaChat-3-Pro"] = { "GigaChat-2-Pro", "GigaChat-2" },
-  ["GigaChat-2-Max"] = { "GigaChat-2-Pro", "GigaChat-2" },
+  ["GigaChat-3-Ultra"] = { "GigaChat-3-Pro", "GigaChat-2-Max", "GigaChat-3-Lightning", "GigaChat-2" },
+  ["GigaChat-3-Pro"] = { "GigaChat-2-Max", "GigaChat-3-Lightning", "GigaChat-2" },
+  ["GigaChat-2-Max"] = { "GigaChat-3-Lightning", "GigaChat-2" },
   ["GigaChat-2-Pro"] = { "GigaChat-2" },
   ["GigaChat-3-Lightning"] = { "GigaChat-2" },
   ["GigaChat-2"] = { "GigaChat-3-Lightning" },
-}
-
-local HARD_PREFIXES = {
-  "почему", "зачем", "отчего", "объясни", "разъясни", "расскажи",
-  "сравни", "подробн", "напиши", "сочини", "придумай", "переведи",
-  "проанализ", "докажи", "разниц", "отличи", "отлича", "рецепт",
-  "спланир", "инструкц", "как работает", "что такое", "чем отлича",
-  "в чем ", "плюсы", "минусы", "истори", "теори",
-}
-
-local HARD_EXACT = {
-  " план ", " плана ", " плану ", " планы ",
-  " смысл ", " смысле ", " суть ",
 }
 
 local BUDGET_MS = 18000
@@ -42,12 +41,14 @@ local RETRY_MIN_MS = 1500
 local FALLBACK_MIN_MS = 3500
 local FRESH_TOKEN_MS = 60000
 local MAX_STATES = 64
+local FAST_CAP_MS = 5000
 
 local cache = { token = nil, expires_at = 0, fetched_at = 0 }
 local states = {}
 local state_order = {}
 local call_seq = 0
 local turn = { text = "", model = "" }
+local pending = { active = false, question = "", answer = "" }
 
 local function deadline_in(ms)
   return jarvis.now() + ms
@@ -314,29 +315,6 @@ local function last_role(messages)
   return ""
 end
 
-local function is_hard_question(text)
-  local norm = jarvis.norm(text or "")
-  if norm == "" then
-    return false
-  end
-  local char_len = utf8.len(norm) or #norm
-  if char_len >= 80 then
-    return true
-  end
-  local padded = " " .. norm .. " "
-  for _, mark in ipairs(HARD_PREFIXES) do
-    if string.find(padded, " " .. mark, 1, true) then
-      return true
-    end
-  end
-  for _, exact in ipairs(HARD_EXACT) do
-    if string.find(padded, exact, 1, true) then
-      return true
-    end
-  end
-  return false
-end
-
 local function saved_model()
   local model = jarvis.settings.model
   if type(model) ~= "string" or model == "" then
@@ -346,6 +324,45 @@ local function saved_model()
     return "auto"
   end
   return model
+end
+
+local function setting_text(key, fallback)
+  local value = jarvis.settings and jarvis.settings[key]
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return fallback
+end
+
+local function fast_model()
+  local model = setting_text("fast_model", DEFAULT_FAST)
+  if FAST_MODELS[model] then
+    return model
+  end
+  return DEFAULT_FAST
+end
+
+local function expert_setting()
+  local model = setting_text("expert_model", DEFAULT_EXPERT)
+  if EXPERT_MODELS[model] then
+    return model
+  end
+  return DEFAULT_EXPERT
+end
+
+local function offer_enabled()
+  local value = jarvis.settings and jarvis.settings.offer_detail
+  return value ~= false and value ~= "false" and value ~= 0
+end
+
+local function expert_wait_ms()
+  local seconds = tonumber(jarvis.settings and jarvis.settings.expert_wait_s) or 8
+  if seconds < 4 then
+    seconds = 4
+  elseif seconds > 12 then
+    seconds = 12
+  end
+  return math.floor(seconds * 1000)
 end
 
 local function classify_call_kind(messages, functions_count)
@@ -371,38 +388,107 @@ local function classify_call_kind(messages, functions_count)
   return "dialog"
 end
 
-local function choose_model(request, call_kind)
-  local wanted = request.model
-  if type(wanted) ~= "string" or wanted == "" then
-    wanted = saved_model()
-  end
-  if not KNOWN[wanted] then
-    wanted = "auto"
-  end
-  if wanted ~= "auto" then
-    return wanted, false
-  end
-
-  if call_kind ~= "dialog" then
-    return SIMPLE_MODEL, false
-  end
-
-  local text = last_user_text(request.messages)
-  local role = last_role(request.messages)
-  if (role == "tool" or role == "function") and turn.model ~= "" and turn.text == text then
-    return turn.model, true
-  end
-
-  local model = is_hard_question(text) and HARD_MODEL or SIMPLE_MODEL
-  turn.text = text
-  turn.model = model
-  return model, true
-end
-
 local function ascii_lower(text)
   return (string.gsub(text, "[A-Z]", function(ch)
     return string.char(string.byte(ch) + 32)
   end))
+end
+
+local function norm_text(text)
+  if type(jarvis.norm) == "function" then
+    return jarvis.norm(text or "")
+  end
+  return ascii_lower(text or "")
+end
+
+local function has_phrase(norm, phrase)
+  return string.find(" " .. norm .. " ", " " .. phrase .. " ", 1, true) ~= nil
+    or string.find(norm, phrase, 1, true) ~= nil
+end
+
+local function looks_like_offer(text)
+  local norm = norm_text(text)
+  return string.find(norm, "подробнее", 1, true) ~= nil
+end
+
+local function wants_detail(text)
+  if not pending.active or not offer_enabled() then
+    return false
+  end
+  local norm = norm_text(text)
+  if norm == "" then
+    return false
+  end
+  local length = utf8 and utf8.len(norm) or #norm
+  if length > 42 then
+    return false
+  end
+  if norm == "да" or norm == "давай" or norm == "ага" or norm == "угу" then
+    return true
+  end
+  return has_phrase(norm, "подробнее")
+    or has_phrase(norm, "перепроверь")
+    or has_phrase(norm, "получше")
+    or has_phrase(norm, "эксперт")
+end
+
+local function expert_function()
+  local properties = {}
+  if expert_setting() == "choose" then
+    properties.level = {
+      type = "string",
+      enum = { "pro", "ultra" },
+      description = "pro, если хватит GigaChat 3 Pro; ultra для самого сложного разбора",
+    }
+  end
+  return {
+    name = "consult_expert",
+    description = "Вызови, если нужен сложный разбор, несколько шагов рассуждения или специальные знания. Для простого факта, короткой команды и обычного ответа не вызывай.",
+    parameters = { type = "object", properties = properties },
+  }
+end
+
+local function with_route_hint(messages)
+  local out = convert_messages(messages)
+  local hint = " Сначала ответь сам, если вопрос простой или это команда колонки. Если нужен сложный разбор, не пиши длинный ответ, а вызови consult_expert."
+  if offer_enabled() then
+    hint = hint .. " Если короткого ответа достаточно, но тему можно разобрать глубже, ответь коротко и спроси: «Разобрать подробнее?»"
+  end
+  if #out > 0 and out[1].role == "system" then
+    out[1] = { role = "system", content = (out[1].content or "") .. hint }
+  else
+    table.insert(out, 1, { role = "system", content = hint })
+  end
+  return out
+end
+
+local function expert_messages(messages, detail)
+  local out = convert_messages(messages)
+  local hint = " Ты эксперт. Ответь по существу, коротко и вслух. Команду колонки не повторяй, если она уже выполнена."
+  if detail and pending.question ~= "" then
+    hint = hint .. " Хозяин просит разобрать подробнее. Предыдущий вопрос: " .. pending.question
+    if pending.answer ~= "" then
+      hint = hint .. " Короткий ответ уже был: " .. pending.answer
+    end
+  end
+  if #out > 0 and out[1].role == "system" then
+    out[1] = { role = "system", content = (out[1].content or "") .. hint }
+  else
+    table.insert(out, 1, { role = "system", content = hint })
+  end
+  return out
+end
+
+local function pick_expert(call)
+  local choice = expert_setting()
+  if choice ~= "choose" then
+    return choice
+  end
+  local level = as_object(call and call.arguments).level
+  if level == "pro" then
+    return "GigaChat-3-Pro"
+  end
+  return DEFAULT_EXPERT
 end
 
 local function model_unavailable(resp, allow_forbidden)
@@ -473,39 +559,30 @@ local function remember_call(message)
   }
 end
 
-local function chat(request)
-  local functions = functions_from_tools(request.tools)
-  local call_kind = classify_call_kind(request.messages, #functions)
-
-  local budget_ms = BUDGET_MS
-  local primary_cap_ms = 9000
-  local reserve_ms = RETRY_MIN_MS
-  if call_kind == "rephrase" then
-    budget_ms = REPHRASE_BUDGET_MS
-    primary_cap_ms = 2800
-    reserve_ms = 500
-  elseif call_kind == "stop_intent" then
-    budget_ms = STOP_INTENT_BUDGET_MS
-    primary_cap_ms = 6000
-    reserve_ms = 1000
+local function requested_model(request)
+  local wanted = request.model
+  if type(wanted) ~= "string" or wanted == "" then
+    wanted = saved_model()
   end
+  if not KNOWN[wanted] then
+    wanted = "auto"
+  end
+  return wanted
+end
 
-  local deadline = deadline_in(budget_ms)
-  local token = acquire_token(deadline, reserve_ms)
-  local model, is_auto = choose_model(request, call_kind)
+local function ask(token, model, messages, functions, deadline, reserve_ms, cap_ms, call_kind)
   local payload = {
     model = model,
-    messages = convert_messages(request.messages),
+    messages = messages,
     temperature = 0.4,
     max_tokens = 512,
   }
-
-  if #functions > 0 then
+  if functions and #functions > 0 then
     payload.functions = functions
     payload.function_call = "auto"
   end
 
-  local wait = math.min(primary_cap_ms, left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100))
+  local wait = math.min(cap_ms, left_ms(deadline) - (reserve_ms or 100))
   if wait < 1000 then
     error("GigaChat: не хватает времени на запрос")
   end
@@ -516,7 +593,7 @@ local function chat(request)
     cache.token, cache.expires_at, cache.fetched_at = nil, 0, 0
     token = acquire_token(deadline, reserve_ms)
     retried_auth = true
-    wait = math.min(primary_cap_ms, left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100))
+    wait = math.min(cap_ms, left_ms(deadline) - (reserve_ms or 100))
     if wait < 1000 then
       error("GigaChat: не хватает времени на повторный запрос")
     end
@@ -527,7 +604,7 @@ local function chat(request)
   if not resp.ok and model_unavailable(resp, allow_forbidden) then
     local chain = FALLBACK[model] or {}
     for _, next_model in ipairs(chain) do
-      local left = left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100)
+      local left = left_ms(deadline) - (reserve_ms or 100)
       local min_needed = call_kind == "dialog" and FALLBACK_MIN_MS or 1200
       if left < min_needed then
         jarvis.log("GigaChat: на запасную модель времени не осталось")
@@ -535,12 +612,9 @@ local function chat(request)
       end
       jarvis.log("GigaChat " .. model .. " недоступна, пробую " .. next_model)
       payload.model = next_model
-      resp = chat_once(token, payload, math.min(5000, left))
+      resp = chat_once(token, payload, math.min(cap_ms, left))
       if resp.ok then
         model = next_model
-        if is_auto then
-          turn.model = next_model
-        end
         break
       end
       if not model_unavailable(resp, true) then
@@ -564,22 +638,115 @@ local function chat(request)
   if not ok_json or type(data) ~= "table" then
     error("GigaChat вернул не JSON")
   end
-
   local message = data.choices and data.choices[1] and data.choices[1].message
   if not message then
     error("GigaChat вернул пустой ответ")
   end
+  return token, model, message
+end
 
+local function finish_message(message, model, user_text, allow_offer)
+  turn.text = user_text
+  turn.model = model
   local call = message.function_call
   if type(call) == "table" and type(call.name) == "string" and call.name ~= "" then
+    pending.active = false
     return remember_call(message)
   end
-
   local content = message.content
   if type(content) ~= "string" or content == "" then
     error("GigaChat вернул пустое сообщение")
   end
+  if allow_offer and looks_like_offer(content) then
+    pending.active = true
+    pending.question = user_text
+    pending.answer = content
+  else
+    pending.active = false
+  end
   return content
+end
+
+local function chat(request)
+  local functions = functions_from_tools(request.tools)
+  local call_kind = classify_call_kind(request.messages, #functions)
+
+  local budget_ms = BUDGET_MS
+  local primary_cap_ms = 9000
+  local reserve_ms = RETRY_MIN_MS
+  if call_kind == "rephrase" then
+    budget_ms = REPHRASE_BUDGET_MS
+    primary_cap_ms = 2800
+    reserve_ms = 500
+  elseif call_kind == "stop_intent" then
+    budget_ms = STOP_INTENT_BUDGET_MS
+    primary_cap_ms = 6000
+    reserve_ms = 1000
+  end
+
+  local deadline = deadline_in(budget_ms)
+  local token = acquire_token(deadline, reserve_ms)
+  local wanted = requested_model(request)
+  local user_text = last_user_text(request.messages)
+  local role = last_role(request.messages)
+  local auto = wanted == "auto"
+  local tool_follow = (role == "tool" or role == "function") and turn.model ~= "" and turn.text == user_text
+
+  if not auto or call_kind ~= "dialog" then
+    local model = auto and fast_model() or wanted
+    local _, used, message = ask(token, model, convert_messages(request.messages), functions,
+      deadline, reserve_ms, primary_cap_ms, call_kind)
+    return finish_message(message, used, user_text, false)
+  end
+
+  if wants_detail(user_text) and not tool_follow then
+    local expert = expert_setting()
+    if expert == "choose" then
+      expert = DEFAULT_EXPERT
+    end
+    local _, used, message = ask(token, expert, expert_messages(request.messages, true), functions,
+      deadline, reserve_ms, expert_wait_ms(), call_kind)
+    pending.active = false
+    return finish_message(message, used, user_text, false)
+  end
+
+  if not tool_follow then
+    pending.active = false
+  end
+
+  local model = fast_model()
+  local routed = true
+  if tool_follow then
+    model = turn.model
+    routed = model == fast_model() or FAST_MODELS[model] == true
+  end
+
+  local messages = convert_messages(request.messages)
+  local call_functions = functions
+  local cap = primary_cap_ms
+  if routed then
+    messages = with_route_hint(request.messages)
+    call_functions = {}
+    for _, fn in ipairs(functions) do
+      call_functions[#call_functions + 1] = fn
+    end
+    call_functions[#call_functions + 1] = expert_function()
+    cap = math.min(FAST_CAP_MS, primary_cap_ms)
+    reserve_ms = math.max(reserve_ms, math.min(expert_wait_ms(), 8000))
+  end
+
+  local message
+  token, model, message = ask(token, model, messages, call_functions, deadline, reserve_ms, cap, call_kind)
+  local call = message.function_call
+  if routed and type(call) == "table" and call.name == "consult_expert" then
+    local expert = pick_expert(call)
+    jarvis.log("GigaChat: сложный вопрос, зову " .. expert)
+    local used
+    token, used, message = ask(token, expert, expert_messages(request.messages, false), functions,
+      deadline, RETRY_MIN_MS, expert_wait_ms(), call_kind)
+    return finish_message(message, used, user_text, false)
+  end
+  return finish_message(message, model, user_text, routed and offer_enabled())
 end
 
 local function ready_status(settings)
@@ -608,6 +775,7 @@ return {
     cache.token, cache.expires_at, cache.fetched_at = nil, 0, 0
     forget_states()
     turn = { text = "", model = "" }
+    pending = { active = false, question = "", answer = "" }
     jarvis.status(ready_status(settings))
   end,
 
