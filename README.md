@@ -6,7 +6,7 @@ Lua-плагин, который подключает текстовую мод�
 
 ## Установка
 
-В панели колонки откройте каталог плагинов сообщества и найдите GigaChat. Репозиторий: [ilexahub/yajarvis-gigachat](https://github.com/ilexahub/yajarvis-gigachat).
+В панели колонки откройте каталог плагинов сообщества и найдите GigaChat. Репозиторий: [ilexahub/yajarvis-gigachat](https://github.com/ilexahub/yajarvis-gigachat). В релизе рядом с `jarvis-plugin.zip` лежит `SHA256SUMS`, по нему колонка проверяет архив.
 
 После установки в настройках плагина укажите ключ авторизации из кабинета Sber. Это Base64 от Client ID и Client Secret. Ключ хранится в настройках плагина на колонке и в репозиторий не входит.
 
