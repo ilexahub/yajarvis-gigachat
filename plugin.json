@@ -1,0 +1,63 @@
+{
+  "id": "gigachat",
+  "name": "GigaChat",
+  "version": "0.3.2",
+  "description": "Текстовая модель GigaChat для Джарвиса. Умеет выбирать модель и в режиме «Авто» брать Lite для простых просьб и Ultra для сложных вопросов. Переводит инструменты колонки в функции Сбера. Ходит только на адреса Сбера и доверяет корню Минцифры только внутри этого плагина.",
+  "author": "ilexahub",
+  "homepage": "https://github.com/ilexahub/yajarvis-gigachat",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "assistant",
+  "types": ["llm"],
+  "provides": ["llm"],
+  "icon": "voice",
+  "min_core": "0.10.29",
+  "permissions": ["network"],
+  "network_allow": [
+    "ngw.devices.sberbank.ru",
+    "api.giga.chat"
+  ],
+  "tls_roots": ["russian_trusted"],
+  "settings": [
+    {
+      "key": "gigachat_auth_key",
+      "label": "Ключ авторизации GigaChat",
+      "type": "password",
+      "required": true,
+      "hint": "Authorization Key из кабинета Sber. Это Base64 от Client ID и Client Secret."
+    },
+    {
+      "key": "gigachat_scope",
+      "label": "Доступ",
+      "type": "select",
+      "default": "GIGACHAT_API_PERS",
+      "options": ["GIGACHAT_API_PERS", "GIGACHAT_API_B2B", "GIGACHAT_API_CORP"]
+    },
+    {
+      "key": "model",
+      "label": "Модель",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        "auto",
+        "GigaChat-2",
+        "GigaChat-2-Pro",
+        "GigaChat-2-Max",
+        "GigaChat-3-Lightning",
+        "GigaChat-3-Pro",
+        "GigaChat-3-Ultra"
+      ],
+      "option_labels": {
+        "auto": "Авто: простые на Lite, сложные на Ultra",
+        "GigaChat-2": "GigaChat 2 Lite",
+        "GigaChat-2-Pro": "GigaChat 2 Pro",
+        "GigaChat-2-Max": "GigaChat 2 Max",
+        "GigaChat-3-Lightning": "GigaChat 3 Lightning",
+        "GigaChat-3-Pro": "GigaChat 3 Pro",
+        "GigaChat-3-Ultra": "GigaChat 3 Ultra"
+      },
+      "hint": "В авто простые команды и короткие вопросы идут на GigaChat-2, сложные — на GigaChat-3-Ultra. Если лимит модели кончился, плагин берёт следующую."
+    }
+  ]
+}

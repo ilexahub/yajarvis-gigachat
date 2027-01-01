@@ -1,0 +1,5 @@
+jarvis-plugin.zip
+*.pem
+*.key
+.env
+.env.*

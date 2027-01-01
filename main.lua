@@ -1,0 +1,615 @@
+local TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+local CHAT_URL = "https://api.giga.chat/v1/chat/completions"
+local SIMPLE_MODEL = "GigaChat-2"
+local HARD_MODEL = "GigaChat-3-Ultra"
+
+local KNOWN = {
+  auto = true,
+  ["GigaChat-2"] = true,
+  ["GigaChat-2-Pro"] = true,
+  ["GigaChat-2-Max"] = true,
+  ["GigaChat-3-Lightning"] = true,
+  ["GigaChat-3-Pro"] = true,
+  ["GigaChat-3-Ultra"] = true,
+}
+
+local FALLBACK = {
+  ["GigaChat-3-Ultra"] = { "GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2" },
+  ["GigaChat-3-Pro"] = { "GigaChat-2-Pro", "GigaChat-2" },
+  ["GigaChat-2-Max"] = { "GigaChat-2-Pro", "GigaChat-2" },
+  ["GigaChat-2-Pro"] = { "GigaChat-2" },
+  ["GigaChat-3-Lightning"] = { "GigaChat-2" },
+  ["GigaChat-2"] = { "GigaChat-3-Lightning" },
+}
+
+local HARD_PREFIXES = {
+  "почему", "зачем", "отчего", "объясни", "разъясни", "расскажи",
+  "сравни", "подробн", "напиши", "сочини", "придумай", "переведи",
+  "проанализ", "докажи", "разниц", "отличи", "отлича", "рецепт",
+  "спланир", "инструкц", "как работает", "что такое", "чем отлича",
+  "в чем ", "плюсы", "минусы", "истори", "теори",
+}
+
+local HARD_EXACT = {
+  " план ", " плана ", " плану ", " планы ",
+  " смысл ", " смысле ", " суть ",
+}
+
+local BUDGET_MS = 18000
+local STOP_INTENT_BUDGET_MS = 8500
+local REPHRASE_BUDGET_MS = 3500
+local RETRY_MIN_MS = 1500
+local FALLBACK_MIN_MS = 3500
+local FRESH_TOKEN_MS = 60000
+local MAX_STATES = 64
+
+local cache = { token = nil, expires_at = 0, fetched_at = 0 }
+local states = {}
+local state_order = {}
+local call_seq = 0
+local turn = { text = "", model = "" }
+
+local function deadline_in(ms)
+  return jarvis.now() + ms
+end
+
+local function left_ms(deadline)
+  return deadline - jarvis.now()
+end
+
+local function forget_states()
+  states = {}
+  state_order = {}
+end
+
+local function trim_states()
+  while #state_order > MAX_STATES do
+    local oldest = table.remove(state_order, 1)
+    states[oldest] = nil
+  end
+end
+
+local function fetch_or_error(url, options, context)
+  local ok, response = pcall(jarvis.fetch, url, options)
+  if not ok then
+    error(context .. ": " .. tostring(response))
+  end
+  return response
+end
+
+local function rand_nibble()
+  if type(jarvis.random) == "function" then
+    return jarvis.random(0, 15)
+  end
+  return math.random(0, 15)
+end
+
+local function request_id()
+  return (string.gsub("xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx", "[xy]", function(c)
+    local r = rand_nibble()
+    if c == "y" then
+      r = (r % 4) + 8
+    end
+    return string.format("%x", r)
+  end))
+end
+
+local function token_alive()
+  return cache.token and cache.expires_at > (jarvis.now() + 30000)
+end
+
+local function token_is_fresh()
+  return cache.token ~= nil and (jarvis.now() - (cache.fetched_at or 0)) < FRESH_TOKEN_MS
+end
+
+local function acquire_token(deadline, reserve_ms)
+  if token_alive() then
+    return cache.token
+  end
+
+  local key = jarvis.settings.gigachat_auth_key or ""
+  if key == "" then
+    error("Укажите ключ авторизации GigaChat")
+  end
+
+  local scope = jarvis.settings.gigachat_scope or "GIGACHAT_API_PERS"
+  local wait = math.min(6000, left_ms(deadline) - (reserve_ms or RETRY_MIN_MS))
+  if wait < 1000 then
+    error("GigaChat: не хватает времени на авторизацию")
+  end
+  local resp = fetch_or_error(TOKEN_URL, {
+    method = "POST",
+    timeout_ms = wait,
+    headers = {
+      ["Content-Type"] = "application/x-www-form-urlencoded",
+      ["Accept"] = "application/json",
+      ["RqUID"] = request_id(),
+      ["Authorization"] = "Basic " .. key,
+    },
+    body = "scope=" .. jarvis.urlencode(scope),
+  }, "GigaChat OAuth")
+
+  if not resp.ok then
+    error("GigaChat OAuth HTTP " .. tostring(resp.status))
+  end
+
+  local ok_json, data = pcall(jarvis.json.decode, resp.body)
+  if not ok_json or type(data) ~= "table" or not data.access_token then
+    error("GigaChat OAuth не вернул токен")
+  end
+
+  local now = jarvis.now()
+  local expires_at = tonumber(data.expires_at) or 0
+  if expires_at > 1000000000000 then
+    cache.expires_at = expires_at
+  elseif expires_at > 0 then
+    cache.expires_at = expires_at * 1000
+  else
+    cache.expires_at = now + 25 * 60 * 1000
+  end
+  cache.token = data.access_token
+  cache.fetched_at = now
+  return cache.token
+end
+
+local function is_json_object(value)
+  if type(value) ~= "table" then
+    return false
+  end
+  local k = next(value)
+  return k == nil or type(k) == "string"
+end
+
+local function as_object(value)
+  if is_json_object(value) then
+    return value
+  end
+  if type(value) == "table" then
+    return { result = value }
+  end
+  if type(value) == "string" and value ~= "" then
+    local ok, decoded = pcall(jarvis.json.decode, value)
+    if ok then
+      if is_json_object(decoded) then
+        return decoded
+      end
+      return { result = decoded }
+    end
+  end
+  return {}
+end
+
+local function as_json_object_string(value)
+  if is_json_object(value) then
+    return jarvis.json.encode(value)
+  end
+  if type(value) == "table" then
+    return jarvis.json.encode({ result = value })
+  end
+  if type(value) == "string" and value ~= "" then
+    local ok, decoded = pcall(jarvis.json.decode, value)
+    if ok then
+      if is_json_object(decoded) then
+        return value
+      end
+      return jarvis.json.encode({ result = decoded })
+    end
+    return jarvis.json.encode({ result = value })
+  end
+  return "{}"
+end
+
+local function clean_schema(node, depth)
+  if type(node) ~= "table" or (depth or 0) > 5 then
+    return node
+  end
+  local out = {}
+  for k, v in pairs(node) do
+    if (k == "required" or k == "enum") and type(v) == "table" and next(v) == nil then
+    elseif k == "properties" and type(v) == "table" then
+      local props = {}
+      for pk, pv in pairs(v) do
+        props[pk] = clean_schema(pv, (depth or 0) + 1)
+      end
+      out[k] = props
+    elseif k == "items" and type(v) == "table" then
+      out[k] = clean_schema(v, (depth or 0) + 1)
+    else
+      out[k] = v
+    end
+  end
+  return out
+end
+
+local function functions_from_tools(tools)
+  local functions = {}
+  if type(tools) ~= "table" then
+    return functions
+  end
+  for _, tool in ipairs(tools) do
+    local fn = tool["function"] or tool
+    if type(fn) == "table" and type(fn.name) == "string" and fn.name ~= "" then
+      local params = fn.parameters
+      if type(params) == "table" then
+        params = clean_schema(params, 0)
+      else
+        params = { type = "object", properties = {} }
+      end
+      functions[#functions + 1] = {
+        name = fn.name,
+        description = fn.description or "",
+        parameters = params,
+      }
+    end
+  end
+  return functions
+end
+
+local function convert_messages(messages)
+  local out = {}
+  local names = {}
+  if type(messages) ~= "table" then
+    return out
+  end
+  for _, msg in ipairs(messages) do
+    local role = msg.role
+    if role == "tool" then
+      local call_id = msg.tool_call_id or ""
+      local info = states[call_id] or {}
+      out[#out + 1] = {
+        role = "function",
+        name = info.name or names[call_id] or "",
+        content = as_json_object_string(msg.content),
+      }
+    elseif role == "assistant" and type(msg.tool_calls) == "table" and #msg.tool_calls > 0 then
+      local call = msg.tool_calls[1]
+      local fn = call["function"] or {}
+      local call_id = call.id or ""
+      local name = fn.name or ""
+      names[call_id] = name
+      local item = {
+        role = "assistant",
+        content = type(msg.content) == "string" and msg.content or "",
+        function_call = {
+          name = name,
+          arguments = as_object(fn.arguments),
+        },
+      }
+      local state = states[call_id]
+      if state and state.functions_state_id then
+        item.functions_state_id = state.functions_state_id
+      end
+      out[#out + 1] = item
+    else
+      out[#out + 1] = {
+        role = role,
+        content = type(msg.content) == "string" and msg.content or "",
+      }
+    end
+  end
+  return out
+end
+
+local function last_user_text(messages)
+  if type(messages) ~= "table" then
+    return ""
+  end
+  for i = #messages, 1, -1 do
+    local msg = messages[i]
+    if type(msg) == "table" and msg.role == "user" and type(msg.content) == "string" then
+      return msg.content
+    end
+  end
+  return ""
+end
+
+local function last_role(messages)
+  if type(messages) ~= "table" or #messages == 0 then
+    return ""
+  end
+  local msg = messages[#messages]
+  if type(msg) == "table" then
+    return msg.role or ""
+  end
+  return ""
+end
+
+local function is_hard_question(text)
+  local norm = jarvis.norm(text or "")
+  if norm == "" then
+    return false
+  end
+  local char_len = utf8.len(norm) or #norm
+  if char_len >= 80 then
+    return true
+  end
+  local padded = " " .. norm .. " "
+  for _, mark in ipairs(HARD_PREFIXES) do
+    if string.find(padded, " " .. mark, 1, true) then
+      return true
+    end
+  end
+  for _, exact in ipairs(HARD_EXACT) do
+    if string.find(padded, exact, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function saved_model()
+  local model = jarvis.settings.model
+  if type(model) ~= "string" or model == "" then
+    model = jarvis.settings.gigachat_model
+  end
+  if type(model) ~= "string" or model == "" then
+    return "auto"
+  end
+  return model
+end
+
+local function classify_call_kind(messages, functions_count)
+  if functions_count > 0 or type(messages) ~= "table" or #messages ~= 2 then
+    return "dialog"
+  end
+  local first = messages[1]
+  local second = messages[2]
+  if type(first) ~= "table" or type(second) ~= "table" then
+    return "dialog"
+  end
+  if first.role ~= "system" or second.role ~= "user" then
+    return "dialog"
+  end
+  local user_text = type(second.content) == "string" and second.content or ""
+  if string.find(user_text, "Фраза пользователя:", 1, true) == 1 then
+    return "stop_intent"
+  end
+  local sys_text = type(first.content) == "string" and first.content or ""
+  if #sys_text > 0 and #sys_text < 1200 then
+    return "rephrase"
+  end
+  return "dialog"
+end
+
+local function choose_model(request, call_kind)
+  local wanted = request.model
+  if type(wanted) ~= "string" or wanted == "" then
+    wanted = saved_model()
+  end
+  if not KNOWN[wanted] then
+    wanted = "auto"
+  end
+  if wanted ~= "auto" then
+    return wanted, false
+  end
+
+  if call_kind ~= "dialog" then
+    return SIMPLE_MODEL, false
+  end
+
+  local text = last_user_text(request.messages)
+  local role = last_role(request.messages)
+  if (role == "tool" or role == "function") and turn.model ~= "" and turn.text == text then
+    return turn.model, true
+  end
+
+  local model = is_hard_question(text) and HARD_MODEL or SIMPLE_MODEL
+  turn.text = text
+  turn.model = model
+  return model, true
+end
+
+local function ascii_lower(text)
+  return (string.gsub(text, "[A-Z]", function(ch)
+    return string.char(string.byte(ch) + 32)
+  end))
+end
+
+local function model_unavailable(resp, allow_forbidden)
+  if resp.timeout then
+    return true
+  end
+  local status = tonumber(resp.status) or 0
+  if status == 0 or status == 402 or status == 404 or status == 429
+    or status == 500 or status == 502 or status == 503 or status == 504 then
+    return true
+  end
+  if allow_forbidden and status == 403 then
+    return true
+  end
+  if status == 400 or status == 422 then
+    local body = ascii_lower(resp.body or "")
+    if string.find(body, "function", 1, true) ~= nil or string.find(body, "schema", 1, true) ~= nil then
+      return false
+    end
+    return string.find(body, "model", 1, true) ~= nil
+      or string.find(body, "limit", 1, true) ~= nil
+      or string.find(body, "quota", 1, true) ~= nil
+  end
+  return false
+end
+
+local function chat_once(token, payload, timeout_ms)
+  local ok, resp = pcall(jarvis.fetch, CHAT_URL, {
+    method = "POST",
+    timeout_ms = timeout_ms,
+    headers = {
+      ["Authorization"] = "Bearer " .. token,
+      ["Content-Type"] = "application/json",
+      ["Accept"] = "application/json",
+    },
+    body = jarvis.json.encode(payload),
+  })
+  if not ok then
+    return {
+      ok = false,
+      status = 0,
+      timeout = true,
+      body = tostring(resp),
+    }
+  end
+  return resp
+end
+
+local function remember_call(message)
+  call_seq = call_seq + 1
+  local call_id = "giga_" .. tostring(call_seq)
+  local call = message.function_call
+  states[call_id] = {
+    name = call.name,
+    functions_state_id = message.functions_state_id,
+  }
+  state_order[#state_order + 1] = call_id
+  trim_states()
+  return {
+    text = type(message.content) == "string" and message.content or "",
+    tool_calls = {
+      {
+        id = call_id,
+        name = call.name,
+        arguments = as_json_object_string(call.arguments),
+      },
+    },
+  }
+end
+
+local function chat(request)
+  local functions = functions_from_tools(request.tools)
+  local call_kind = classify_call_kind(request.messages, #functions)
+
+  local budget_ms = BUDGET_MS
+  local primary_cap_ms = 9000
+  local reserve_ms = RETRY_MIN_MS
+  if call_kind == "rephrase" then
+    budget_ms = REPHRASE_BUDGET_MS
+    primary_cap_ms = 2800
+    reserve_ms = 500
+  elseif call_kind == "stop_intent" then
+    budget_ms = STOP_INTENT_BUDGET_MS
+    primary_cap_ms = 6000
+    reserve_ms = 1000
+  end
+
+  local deadline = deadline_in(budget_ms)
+  local token = acquire_token(deadline, reserve_ms)
+  local model, is_auto = choose_model(request, call_kind)
+  local payload = {
+    model = model,
+    messages = convert_messages(request.messages),
+    temperature = 0.4,
+    max_tokens = 512,
+  }
+
+  if #functions > 0 then
+    payload.functions = functions
+    payload.function_call = "auto"
+  end
+
+  local wait = math.min(primary_cap_ms, left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100))
+  if wait < 1000 then
+    error("GigaChat: не хватает времени на запрос")
+  end
+
+  local resp = chat_once(token, payload, wait)
+  local retried_auth = false
+  if resp.status == 401 or (resp.status == 403 and not token_is_fresh()) then
+    cache.token, cache.expires_at, cache.fetched_at = nil, 0, 0
+    token = acquire_token(deadline, reserve_ms)
+    retried_auth = true
+    wait = math.min(primary_cap_ms, left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100))
+    if wait < 1000 then
+      error("GigaChat: не хватает времени на повторный запрос")
+    end
+    resp = chat_once(token, payload, wait)
+  end
+
+  local allow_forbidden = retried_auth or token_is_fresh()
+  if not resp.ok and model_unavailable(resp, allow_forbidden) then
+    local chain = FALLBACK[model] or {}
+    for _, next_model in ipairs(chain) do
+      local left = left_ms(deadline) - (call_kind == "dialog" and reserve_ms or 100)
+      local min_needed = call_kind == "dialog" and FALLBACK_MIN_MS or 1200
+      if left < min_needed then
+        jarvis.log("GigaChat: на запасную модель времени не осталось")
+        break
+      end
+      jarvis.log("GigaChat " .. model .. " недоступна, пробую " .. next_model)
+      payload.model = next_model
+      resp = chat_once(token, payload, math.min(5000, left))
+      if resp.ok then
+        model = next_model
+        if is_auto then
+          turn.model = next_model
+        end
+        break
+      end
+      if not model_unavailable(resp, true) then
+        break
+      end
+      model = next_model
+    end
+  end
+
+  if not resp.ok then
+    if resp.timeout then
+      error("GigaChat chat: " .. tostring(resp.body or "превышено время ожидания"))
+    end
+    error("GigaChat HTTP " .. tostring(resp.status) .. ": " .. string.sub(resp.body or "", 1, 180))
+  end
+
+  jarvis.log("GigaChat model=" .. model)
+  jarvis.status("Сейчас " .. model)
+
+  local ok_json, data = pcall(jarvis.json.decode, resp.body)
+  if not ok_json or type(data) ~= "table" then
+    error("GigaChat вернул не JSON")
+  end
+
+  local message = data.choices and data.choices[1] and data.choices[1].message
+  if not message then
+    error("GigaChat вернул пустой ответ")
+  end
+
+  local call = message.function_call
+  if type(call) == "table" and type(call.name) == "string" and call.name ~= "" then
+    return remember_call(message)
+  end
+
+  local content = message.content
+  if type(content) ~= "string" or content == "" then
+    error("GigaChat вернул пустое сообщение")
+  end
+  return content
+end
+
+local function ready_status(settings)
+  settings = settings or jarvis.settings or {}
+  local key = settings.gigachat_auth_key or ""
+  if key == "" then
+    return "Укажите ключ авторизации GigaChat"
+  end
+  local model = settings.model
+  if type(model) ~= "string" or model == "" then
+    model = settings.gigachat_model
+  end
+  if type(model) ~= "string" or model == "" or model == "auto" then
+    return "Готов, авто"
+  end
+  return "Готов, " .. model
+end
+
+return {
+  init = function()
+    math.randomseed(math.floor(jarvis.now() / 1000))
+    jarvis.status(ready_status())
+  end,
+
+  configure = function(settings)
+    cache.token, cache.expires_at, cache.fetched_at = nil, 0, 0
+    forget_states()
+    turn = { text = "", model = "" }
+    jarvis.status(ready_status(settings))
+  end,
+
+  chat = chat,
+}
